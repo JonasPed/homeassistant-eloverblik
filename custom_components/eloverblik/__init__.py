@@ -9,6 +9,7 @@ import voluptuous as vol
 from homeassistant.util import Throttle
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from pyeloverblik import eloverblik as pyeloverblik_module
 from pyeloverblik.models import TimeSeries
 from pyeloverblik.eloverblik import Eloverblik
 
@@ -21,6 +22,27 @@ CONFIG_SCHEMA = vol.Schema({DOMAIN: vol.Schema({})}, extra=vol.ALLOW_EXTRA)
 PLATFORMS = ["sensor"]
 
 MIN_TIME_BETWEEN_UPDATES = timedelta(minutes=60)
+DEFAULT_HTTP_TIMEOUT = 30
+
+
+def ensure_pyeloverblik_timeout(timeout: int = DEFAULT_HTTP_TIMEOUT) -> None:
+    """Raise pyeloverblik's hardcoded 5s HTTP timeout to avoid ReadTimeoutError."""
+    http_session = getattr(pyeloverblik_module, "http", None)
+    if http_session is None or getattr(http_session, "_ha_timeout_patched", False):
+        return
+
+    original_request = http_session.request
+
+    def _request_with_min_timeout(method, url, *args, **kwargs):
+        current_timeout = kwargs.get("timeout")
+        if current_timeout is None or (
+            isinstance(current_timeout, (int, float)) and current_timeout < timeout
+        ):
+            kwargs["timeout"] = timeout
+        return original_request(method, url, *args, **kwargs)
+
+    http_session.request = _request_with_min_timeout
+    http_session._ha_timeout_patched = True
 
 
 async def async_setup(hass: HomeAssistant, config: dict):
@@ -58,6 +80,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry):
 
 class HassEloverblik:
     def __init__(self, refresh_token, metering_point):
+        ensure_pyeloverblik_timeout()
         self._client = Eloverblik(refresh_token)
         self._metering_point = metering_point
 
