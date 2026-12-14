@@ -22,6 +22,43 @@ PLATFORMS = ["sensor"]
 
 MIN_TIME_BETWEEN_UPDATES = timedelta(minutes=60)
 
+# Eloverblik can return a day before all its hours are measured: the missing
+# hours come with quality A02 ("not available") or A05 ("incomplete") and
+# quantity 0, and pyeloverblik drops the quality. Used as they are, those zeros
+# stay in the statistic for good, because the next fetch starts after the last
+# imported hour. So only the days before the first incomplete day are used, and
+# that day is fetched again on a later update. A day that is still incomplete
+# after INCOMPLETE_GIVE_UP is used as it is, so a gap that is never filled
+# can't stop the statistic.
+INCOMPLETE_QUALITIES = ("A02", "A05")
+INCOMPLETE_GIVE_UP = timedelta(days=7)
+
+
+def _drop_incomplete_days(parsed: dict, json_response) -> dict:
+    """Keep only the days before the first day that still misses hours."""
+    first_incomplete = None
+    try:
+        # pyeloverblik parses only the first time series, so check the same one
+        time_series = json_response["result"][0]["MyEnergyData_MarketDocument"]["TimeSeries"][0]
+        for period in time_series.get("Period") or []:
+            points = period.get("Point") or []
+            if not any(p.get("out_Quantity.quality") in INCOMPLETE_QUALITIES for p in points):
+                continue
+            end = datetime.strptime(period["timeInterval"]["end"], "%Y-%m-%dT%H:%M:%S%z")
+            if datetime.now(end.tzinfo) - end > INCOMPLETE_GIVE_UP:
+                _LOGGER.info(f"Eloverblik day ending {end} still misses hours after {INCOMPLETE_GIVE_UP.days} days, using it as it is")
+                continue
+            if first_incomplete is None or end < first_incomplete:
+                first_incomplete = end
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+        return parsed
+
+    if first_incomplete is None:
+        return parsed
+
+    _LOGGER.debug(f"Eloverblik days from the one ending {first_incomplete} still miss hours, waiting for them")
+    return {k: v for k, v in parsed.items() if isinstance(k, datetime) and k < first_incomplete}
+
 
 async def async_setup(hass: HomeAssistant, config: dict):
     """Set up the Eloverblik component."""
@@ -98,7 +135,7 @@ class HassEloverblik:
             if raw_data.status == 200:
                 json_response = json.loads(raw_data.body)
                 parsed = self._client._parse_result(json_response)
-                return parsed
+                return _drop_incomplete_days(parsed, json_response)
             else:
                 _LOGGER.warn(f"Error from eloverblik while getting historic data: {raw_data.status} - {raw_data.body}")
         except requests.exceptions.HTTPError as he:
@@ -152,12 +189,31 @@ class HassEloverblik:
         else:
             return None
 
+    def _get_latest_complete_day(self) -> TimeSeries:
+        """Like pyeloverblik's get_latest, but skips days that still miss hours."""
+        raw_data = self._client.get_time_series(self._metering_point,
+                                                from_date=datetime.now()-timedelta(days=8),
+                                                to_date=datetime.now())
+        if raw_data.status != 200:
+            return TimeSeries(raw_data.status, None, None, raw_data.body)
+
+        json_response = json.loads(raw_data.body)
+        days = _drop_incomplete_days(self._client._parse_result(json_response), json_response)
+
+        dates = [k for k in days if isinstance(k, datetime)]
+        if dates:
+            return days[max(dates)]
+        if days:
+            # pyeloverblik's own "no data yet" result
+            return next(iter(days.values()))
+        return TimeSeries(404, None, None, "No complete day in the last 8 days yet.")
+
     @Throttle(MIN_TIME_BETWEEN_UPDATES)
     def update_energy(self):
         _LOGGER.debug("Fetching energy data from Eloverblik")
 
         try: 
-            day_data = self._client.get_latest(self._metering_point)
+            day_data = self._get_latest_complete_day()
             if day_data.status == 200:
                 self._day_data = day_data
             else:
