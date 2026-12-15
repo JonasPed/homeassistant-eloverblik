@@ -1,5 +1,5 @@
 """Platform for Eloverblik sensor integration."""
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import logging
 import pytz
 from homeassistant.const import UnitOfEnergy
@@ -8,6 +8,7 @@ from homeassistant.components.recorder.statistics import (
     DOMAIN as RECORDER_DOMAIN,
     async_import_statistics,
     get_last_statistics,
+    statistics_during_period,
 )
 from homeassistant.components.recorder.models import (
     StatisticData,
@@ -25,10 +26,15 @@ from homeassistant.util import Throttle
 from homeassistant.util.unit_conversion import EnergyConverter
 from homeassistant.helpers.entity import Entity
 from pyeloverblik.models import TimeSeries
-from .__init__ import HassEloverblik, MIN_TIME_BETWEEN_UPDATES
+from .__init__ import HassEloverblik, MIN_TIME_BETWEEN_UPDATES, INCOMPLETE_QUALITIES
 from .const import DOMAIN, CURRENCY_KRONER_PER_KILO_WATT_HOUR
 
 _LOGGER = logging.getLogger(__name__)
+
+# Eloverblik revises values after delivering them, so the statistic re-fetches
+# the last REFETCH_DAYS days at most every REFRESH_INTERVAL.
+REFETCH_DAYS = 7
+REFRESH_INTERVAL = timedelta(hours=6)
 
 async def async_setup_entry(hass: HomeAssistant, config: ConfigEntry, async_add_entities):
     """Set up the sensor platform."""
@@ -223,6 +229,7 @@ class EloverblikStatistic(SensorEntity):
         self._attr_name = "Eloverblik Energy Statistic"
         self._attr_unique_id = f"{hass_eloverblik.get_metering_point()}-statistic"
         self._hass_eloverblik = hass_eloverblik
+        self._last_refresh = None
 
     async def async_will_remove_from_hass(self) -> None:
         """Cleanup callback to remove statistics when deleting entity"""
@@ -233,25 +240,40 @@ class EloverblikStatistic(SensorEntity):
         """Continually update history"""
         last_stat = await self._get_last_stat(self.hass)
 
-        if last_stat is not None and pytz.utc.localize(datetime.now()) - pytz.utc.localize(datetime.utcfromtimestamp(last_stat["start"])) < timedelta(days=1):
+        now = datetime.now(timezone.utc)
+        refresh = self._last_refresh is None or now - self._last_refresh >= REFRESH_INTERVAL
+
+        if not refresh and last_stat is not None and pytz.utc.localize(datetime.now()) - pytz.utc.localize(datetime.utcfromtimestamp(last_stat["start"])) < timedelta(days=1):
             # If less than 1 day since last record, don't pull new data.
             # Data is available at the earliest a day after.
             return
 
-        self.hass.async_create_task(self._update_data(last_stat))
+        if refresh:
+            self._last_refresh = now
 
-    async def _update_data(self, last_stat: StatisticData):
+        self.hass.async_create_task(self._update_data(last_stat, refresh))
+
+    async def _update_data(self, last_stat: StatisticData, refresh: bool = False):
+        imported_until = None
         if last_stat is None:
             # if none import from last january
             from_date = datetime(datetime.today().year-1, 1, 1)
         else:
-            # Next day at noon (eloverblik.py will strip time)
-            from_date = pytz.utc.localize(datetime.utcfromtimestamp(last_stat["start"]) + timedelta(hours=13))
+            last_start = datetime.fromtimestamp(last_stat["start"], timezone.utc)
+            imported_until = last_start + timedelta(hours=1)
+            if refresh:
+                # Eloverblik revises values after delivering them, so re-fetch
+                # the last REFETCH_DAYS days (eloverblik.py will strip time)
+                from_date = last_start - timedelta(days=REFETCH_DAYS)
+            else:
+                # Next day at noon (eloverblik.py will strip time)
+                from_date = pytz.utc.localize(datetime.utcfromtimestamp(last_stat["start"]) + timedelta(hours=13))
 
         data = await self.hass.async_add_executor_job(
             self._hass_eloverblik.get_hourly_data,
             from_date,
-            datetime.now())
+            datetime.now(),
+            imported_until)
 
         if data is not None:
             await self._insert_statistics(data, last_stat)
@@ -265,31 +287,58 @@ class EloverblikStatistic(SensorEntity):
 
         statistics : list[StatisticData] = []
 
-        if last_stat is not None:
-            total = last_stat["sum"]
-        else:
-            total = 0
-
         # Sort time series to ensure correct insertion
-        sorted_time_series = sorted(data.values(), key = lambda timeseries : timeseries.data_date)
+        sorted_time_series = sorted(
+            (ts for ts in data.values() if ts._metering_data and ts.data_date is not None),
+            key = lambda timeseries : timeseries.data_date)
 
+        # (start, value, incomplete)
+        hours: list[tuple[datetime, float, bool]] = []
         for time_series in sorted_time_series:
-            if time_series._metering_data is not None:
-                number_of_hours = len(time_series._metering_data)
+            number_of_hours = len(time_series._metering_data)
+            qualities = getattr(time_series, "qualities", None) or []
 
-                # data_date returned is end of the time series
-                date = time_series.data_date - timedelta(hours=number_of_hours)
+            # data_date returned is end of the time series
+            date = time_series.data_date - timedelta(hours=number_of_hours)
 
-                for hour in range(0, number_of_hours):
-                    start = date + timedelta(hours=hour)
+            for hour in range(0, number_of_hours):
+                incomplete = hour < len(qualities) and qualities[hour] in INCOMPLETE_QUALITIES
+                hours.append((date + timedelta(hours=hour), time_series.get_metering_data(hour+1), incomplete))
 
-                    total += time_series.get_metering_data(hour+1)
+        if not hours:
+            return
 
-                    statistics.append(
-                        StatisticData(
-                            start=start,
-                            sum=total
-                        ))
+        # A re-fetch may cover hours that are already in the statistic. The
+        # sums are then recomputed from the stored sum just before the first
+        # fetched hour, so revised values replace the old ones.
+        total = 0
+        stored = {}
+        if last_stat is not None:
+            before_first = hours[0][0] - timedelta(hours=1)
+            stored = await self._get_stored_sums(before_first, hours[-1][0] + timedelta(hours=1))
+            base = stored.get(round(before_first.timestamp()))
+            if base is not None:
+                total = base
+            else:
+                # No stored hour right before the fetched hours: only append new ones
+                last_start = datetime.fromtimestamp(last_stat["start"], timezone.utc)
+                hours = [h for h in hours if h[0] > last_start]
+                total = last_stat["sum"]
+                stored = {}
+
+        for start, value, incomplete in hours:
+            if incomplete:
+                # Eloverblik sometimes reports already-delivered hours as
+                # missing again (A02, 0 kWh). Keep the stored value for those.
+                ts = round(start.timestamp())
+                if ts in stored and ts - 3600 in stored:
+                    value = stored[ts] - stored[ts - 3600]
+            total += value
+            statistics.append(
+                StatisticData(
+                    start=start,
+                    sum=total
+                ))
 
         metadata = StatisticMetaData(
             name=self._attr_name,
@@ -303,6 +352,20 @@ class EloverblikStatistic(SensorEntity):
 
         if len(statistics) > 0:
             async_import_statistics(self.hass, metadata, statistics)
+
+    async def _get_stored_sums(self, start: datetime, end: datetime) -> dict[int, float]:
+        """Return the stored sums between start and end, keyed by hour start timestamp."""
+        result = await get_instance(self.hass).async_add_executor_job(
+            statistics_during_period, self.hass, start, end,
+            {self.entity_id}, "hour", None, {"sum"})
+        sums = {}
+        for row in result.get(self.entity_id, []):
+            row_start = row["start"]
+            if isinstance(row_start, datetime):
+                row_start = row_start.timestamp()
+            if row.get("sum") is not None:
+                sums[round(row_start)] = row["sum"]
+        return sums
 
     async def _get_last_stat(self, hass: HomeAssistant) -> StatisticData:
         last_stats = await get_instance(hass).async_add_executor_job(
