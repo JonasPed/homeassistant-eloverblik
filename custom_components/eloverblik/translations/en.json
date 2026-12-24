@@ -10,5 +10,18 @@
             }
         },
         "title": "Eloverblik"
+    },
+    "options": {
+        "step": {
+            "init": {
+                "title": "Energy cost",
+                "data": {
+                    "price_entity": "Price sensor"
+                },
+                "data_description": {
+                    "price_entity": "Full price per kWh, including tariffs and taxes. Used to calculate the cost of each hour. Leave empty for no cost."
+                }
+            }
+        }
     }
 }

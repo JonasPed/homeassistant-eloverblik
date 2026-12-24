@@ -10,5 +10,18 @@
             }
         },
         "title": "Eloverblik"
+    },
+    "options": {
+        "step": {
+            "init": {
+                "title": "Energikostnad",
+                "data": {
+                    "price_entity": "Prissensor"
+                },
+                "data_description": {
+                    "price_entity": "Full pris per kWh inkludert nettleie og avgifter. Brukes til å beregne kostnaden for hver time. La feltet stå tomt for ingen kostnad."
+                }
+            }
+        }
     }
 }
