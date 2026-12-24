@@ -178,6 +178,15 @@ The statistic will continually be updateed daily.
 
 > **_NOTE:_**  The data will be delayed between 1 and 3 days, depending on your local grid operator (DSO).
 
+### Cost in the Energy dashboard
+
+Home Assistant can't calculate the cost of energy that is imported afterwards, so choosing a price entity in the Energy dashboard gives a cost of 0.
+Instead, the integration can create a cost statistic:
+
+1. Go to **Settings > Devices & services > Eloverblik > Configure** and choose a sensor with the full price per kWh, in the currency Home Assistant uses. The sensor must have long-term statistics.
+2. The next time the integration fetches data, the statistic `Eloverblik Energy Cost <metering point>` is created. It starts from the first hour that has a stored price.
+3. In the Energy dashboard settings, edit the grid consumption, choose **Use an entity tracking the total costs** and select the statistic.
+
 Below are two examples of UI yaml configuration to display the values.
 
 ### Yesterdays consumption example:
