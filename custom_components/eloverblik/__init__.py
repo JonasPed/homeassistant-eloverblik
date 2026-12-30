@@ -30,21 +30,34 @@ MIN_TIME_BETWEEN_UPDATES = timedelta(minutes=60)
 # that day is fetched again on a later update. A day that is still incomplete
 # after INCOMPLETE_GIVE_UP is used as it is, so a gap that is never filled
 # can't stop the statistic.
+#
+# Days that are already in the statistic don't hold anything back: Eloverblik
+# sometimes reports an already-delivered day as A02 again, and the statistic
+# keeps its stored values for those hours (see EloverblikStatistic). The
+# qualities are attached to each day as `qualities` for that purpose.
 INCOMPLETE_QUALITIES = ("A02", "A05")
 INCOMPLETE_GIVE_UP = timedelta(days=7)
 
 
-def _drop_incomplete_days(parsed: dict, json_response) -> dict:
-    """Keep only the days before the first day that still misses hours."""
+def _drop_incomplete_days(parsed: dict, json_response, imported_until: datetime | None = None) -> dict:
+    """Keep only the days before the first day that still misses hours.
+
+    Days ending at or before imported_until are already in the statistic and
+    are kept even when they are incomplete.
+    """
     first_incomplete = None
     try:
         # pyeloverblik parses only the first time series, so check the same one
         time_series = json_response["result"][0]["MyEnergyData_MarketDocument"]["TimeSeries"][0]
         for period in time_series.get("Period") or []:
             points = period.get("Point") or []
+            end = datetime.strptime(period["timeInterval"]["end"], "%Y-%m-%dT%H:%M:%S%z")
+            if isinstance(parsed.get(end), TimeSeries):
+                parsed[end].qualities = [p.get("out_Quantity.quality") for p in points]
             if not any(p.get("out_Quantity.quality") in INCOMPLETE_QUALITIES for p in points):
                 continue
-            end = datetime.strptime(period["timeInterval"]["end"], "%Y-%m-%dT%H:%M:%S%z")
+            if imported_until is not None and end <= imported_until:
+                continue
             if datetime.now(end.tzinfo) - end > INCOMPLETE_GIVE_UP:
                 _LOGGER.info(f"Eloverblik day ending {end} still misses hours after {INCOMPLETE_GIVE_UP.days} days, using it as it is")
                 continue
@@ -127,7 +140,7 @@ class HassEloverblik:
             return None
 
     @Throttle(MIN_TIME_BETWEEN_UPDATES)
-    def get_hourly_data(self, from_date: datetime, to_date: datetime) -> dict[datetime, TimeSeries]:
+    def get_hourly_data(self, from_date: datetime, to_date: datetime, imported_until: datetime | None = None) -> dict[datetime, TimeSeries]:
         """Used to get hourly data for a meter between two dates."""
 
         try:
@@ -135,7 +148,7 @@ class HassEloverblik:
             if raw_data.status == 200:
                 json_response = json.loads(raw_data.body)
                 parsed = self._client._parse_result(json_response)
-                return _drop_incomplete_days(parsed, json_response)
+                return _drop_incomplete_days(parsed, json_response, imported_until)
             else:
                 _LOGGER.warn(f"Error from eloverblik while getting historic data: {raw_data.status} - {raw_data.body}")
         except requests.exceptions.HTTPError as he:
