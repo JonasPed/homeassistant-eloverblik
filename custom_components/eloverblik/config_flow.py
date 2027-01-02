@@ -7,6 +7,7 @@ import voluptuous as vol
 from homeassistant import config_entries, core, exceptions
 from pyeloverblik.eloverblik import Eloverblik
 
+from . import ensure_pyeloverblik_timeout
 from .const import DOMAIN  # pylint:disable=unused-import
 
 _LOGGER = logging.getLogger(__name__)
@@ -25,6 +26,7 @@ async def validate_input(hass: core.HomeAssistant, data):
     token = data["refresh_token"]
     metering_point = data["metering_point"]
 
+    ensure_pyeloverblik_timeout()
     service = Eloverblik(token)
 
     try:
