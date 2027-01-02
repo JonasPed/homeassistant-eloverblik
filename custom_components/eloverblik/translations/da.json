@@ -10,5 +10,18 @@
             }
         },
         "title": "Eloverblik"
+    },
+    "options": {
+        "step": {
+            "init": {
+                "title": "Energiomkostninger",
+                "data": {
+                    "price_entity": "Prissensor"
+                },
+                "data_description": {
+                    "price_entity": "Fuld pris pr. kWh inkl. tariffer og afgifter. Bruges til at beregne prisen for hver time. Lad feltet stå tomt for ingen omkostninger."
+                }
+            }
+        }
     }
 }

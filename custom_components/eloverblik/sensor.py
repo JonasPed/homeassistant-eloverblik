@@ -28,6 +28,7 @@ from homeassistant.helpers.entity import Entity
 from pyeloverblik.models import TimeSeries
 from .__init__ import HassEloverblik, MIN_TIME_BETWEEN_UPDATES, INCOMPLETE_QUALITIES
 from .const import DOMAIN, CURRENCY_KRONER_PER_KILO_WATT_HOUR
+from .cost import async_update_cost_statistic
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -47,7 +48,7 @@ async def async_setup_entry(hass: HomeAssistant, config: ConfigEntry, async_add_
     for hour in range(1, 25):
         sensors.append(EloverblikEnergy(f"Eloverblik Energy {hour-1}-{hour}", 'hour', eloverblik, hour))
     sensors.append(EloverblikTariff("Eloverblik Tariff Sum", eloverblik))
-    sensors.append(EloverblikStatistic(eloverblik))
+    sensors.append(EloverblikStatistic(eloverblik, config))
 
     async_add_entities(sensors)
 
@@ -225,7 +226,8 @@ class EloverblikStatistic(SensorEntity):
     _attr_device_class = SensorDeviceClass.ENERGY
     _attr_state_class = SensorStateClass.TOTAL
 
-    def __init__(self, hass_eloverblik: HassEloverblik):
+    def __init__(self, hass_eloverblik: HassEloverblik, config: ConfigEntry):
+        self._config = config
         self._attr_name = "Eloverblik Energy Statistic"
         self._attr_unique_id = f"{hass_eloverblik.get_metering_point()}-statistic"
         self._hass_eloverblik = hass_eloverblik
@@ -279,6 +281,8 @@ class EloverblikStatistic(SensorEntity):
             await self._insert_statistics(data, last_stat)
         else:
             _LOGGER.debug("None data was returned from Eloverblik")
+
+        await async_update_cost_statistic(self.hass, self._config, self.entity_id)
 
     async def _insert_statistics(
         self,
